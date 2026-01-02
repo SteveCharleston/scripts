@@ -1,0 +1,145 @@
+#!/bin/bash
+
+DEV="/dev/nvme0n1p2"
+DEV_UUID=$(sudo blkid -s UUID -o value $DEV)
+MNT_POINT="/mnt/btrfs"
+DIST="ubuntu"
+
+DIST_MNT_POINT="/mnt/target"
+
+DIRS=("" home var/log var/cache var/lib/docker var/lib/containers var/lib/libvirt snapshots)
+
+if [[ $(whoami) != "root" ]] ; then
+    echo "This script must be run as root. Exiting."
+    exit 1
+fi
+
+function reverse() {
+    # first argument is the array to reverse
+    # second is the output array
+    declare -n arr="$1" rev="$2"
+    for i in "${arr[@]}"
+    do
+        rev=("$i" "${rev[@]}")
+    done
+}
+
+function format_dev() {
+    echo "Formatting $DEV as Btrfs filesystem"
+    mkfs.btrfs -f -L BTRFSROOT $DEV
+}
+
+function unmount_all() {
+    # unmounting first if already mounted
+    reverse DIRS REVERSED_DIRS
+    for f in "${REVERSED_DIRS[@]}"; do
+        if mountpoint -q $DIST_MNT_POINT/$f; then
+            echo "Unmounting $DIST_MNT_POINT/$f"
+            umount $DIST_MNT_POINT/$f
+        fi
+    done
+
+    if mountpoint -q $MNT_POINT; then
+        echo "Unmounting $MNT_POINT"
+        umount $MNT_POINT
+    fi
+}
+
+function create_mountpoints() {
+    if ! [ -e $MNT_POINT ]; then
+        echo "Mount point $MNT_POINT does not exist. Creating it."
+        mkdir -p $MNT_POINT
+    fi
+
+    if ! [ -e $DIST_MNT_POINT ]; then
+        echo "Mount point $DIST_MNT_POINT does not exist. Creating it."
+        sudo mkdir -p $DIST_MNT_POINT
+    fi
+}
+
+function create_subvols() {
+    if ! mountpoint -q $MNT_POINT; then
+        echo "Mounting Btrfs filesystem $DEV to $MNT_POINT"
+        mount $DEV $MNT_POINT
+    fi
+    for f in "${DIRS[@]}"; do
+        mkdir -p $MNT_POINT/$DIST/$f
+        if ! btrfs subvolume list $MNT_POINT | grep -q "$DIST/@${f//\//_}\$"; then
+            echo "Creating Btrfs subvolume	@${f//\//_}	for	/$f"
+            btrfs subvolume create $MNT_POINT/$DIST/@${f//\//_}
+            ls -lhd $MNT_POINT/$DIST/@${f//\//_}
+            btrfs subvolume show $MNT_POINT/$DIST/@${f//\//_}
+            echo
+        fi
+    done
+    echo
+    echo "Btrfs subvolumes created or exist already."
+    echo
+}
+
+function mounting_dist_subvols() {
+    for f in "${DIRS[@]}"; do
+        if ! [ -e $DIST_MNT_POINT/$f ]; then
+            echo "Creating mount point $DIST_MNT_POINT/$f"
+            mkdir -p $DIST_MNT_POINT/$f
+        fi
+        echo "Mounting Btrfs subvolume	$DIST/@${f//\//_}	to	$DIST_MNT_POINT/$f"
+        mount -o subvol=$DIST/@${f//\//_} $DEV $DIST_MNT_POINT/$f
+    done
+}
+
+function copy_filesystem() {
+    echo "Copying filesystem to Btrfs subvolumes. This may take a while..."
+    rsync -aHAXv --numeric-ids --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/swap.img","/home/*"} / $DIST_MNT_POINT/
+
+    echo "Filesystem copy completed."
+}
+
+function generate_fstab() {
+    # Output fstab entries for the created subvolumes
+    echo
+    echo "Generated /etc/fstab entries:"
+    echo "--------------------------------"
+    echo '# <file system> <mount point>   <type>  <options>       <dump>  <pass>' | batcat -pl fstab
+    for f in "${DIRS[@]}"; do
+        echo "UUID=$DEV_UUID	/$f	btrfs	subvol=$DIST/@${f//\//_},noatime,compress=zstd:3,ssd,discard=async	0	1" | batcat -pl fstab
+    done
+    echo "/dev/disk/by-uuid/8C05-1750 /boot/efi vfat defaults 0 1" | batcat -pl fstab
+    echo "/dev/disk/by-uuid/8a33697a-96d7-49b1-aab7-a501b2f2179f /home ext4 defaults 0 1" | batcat -pl fstab
+    echo "/dev/disk/by-label/nvmeswap     none    swap    sw      0       0" | batcat -pl fstab
+}
+
+unmount_all
+if [[ $1 == "--unmount-only" ]] ; then
+    echo "Unmounting only as per --unmount-only flag. Exiting."
+    exit 0
+fi
+if [[ $1 == "--format" ]] ; then
+    format_dev
+fi
+
+create_mountpoints
+create_subvols
+mounting_dist_subvols
+generate_fstab
+
+
+# # Mount the root subvolume first
+# sudo mount -o subvol=ubuntu/@ /dev/sdXX /mnt/target
+# 
+# # Create mount points for the nested subvolumes
+# sudo mkdir -p /mnt/target/{home,var/log,var/tmp,tmp,var/cache,var/crash,var/spool,var/lib/docker,var/lib/containers,var/lib/libvirt,var/lib/flatpak,.snapshots}
+# 
+# # Mount the rest
+# sudo mount -o subvol=ubuntu/@home /dev/sdXX /mnt/target/home
+# sudo mount -o subvol=ubuntu/@var_log /dev/sdXX /mnt/target/var/log
+# sudo mount -o subvol=ubuntu/@var_tmp /dev/sdXX /mnt/target/var/tmp
+# sudo mount -o subvol=ubuntu/@tmp /dev/sdXX /mnt/target/tmp
+# sudo mount -o subvol=ubuntu/@var_cache /dev/sdXX /mnt/target/var/cache
+# sudo mount -o subvol=ubuntu/@var_crash /dev/sdXX /mnt/target/var/crash
+# sudo mount -o subvol=ubuntu/@var_spool /dev/sdXX /mnt/target/var/spool
+# sudo mount -o subvol=ubuntu/@var_lib_docker /dev/sdXX /mnt/target/var/lib/docker
+# sudo mount -o subvol=ubuntu/@var_lib_containers /dev/sdXX /mnt/target/var/lib/containers
+# sudo mount -o subvol=ubuntu/@var_lib_libvirt /dev/sdXX /mnt/target/var/lib/libvirt
+# sudo mount -o subvol=ubuntu/@var_lib_flatpak /dev/sdXX /mnt/target/var/lib/flatpak
+# sudo mount -o subvol=ubuntu/@/.snapshots /dev/sdXX /mnt/target/.snapshots
